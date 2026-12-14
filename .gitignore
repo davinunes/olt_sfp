@@ -1,0 +1,16 @@
+# Chaves privadas e segredos
+id_rsa.priv
+*.priv
+*.pem
+*.key
+
+# Capturas de rede (podem conter tráfego/senhas locais)
+*.pcap
+*.pcapng
+*.cap
+
+# Python / PyInstaller
+__pycache__/
+*.pyc
+build/
+dist/

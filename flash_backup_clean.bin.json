@@ -1,0 +1,13 @@
+{
+  "device": "48:e6:63:17:48:89",
+  "protocol": "EtherType 0x88B6 / FlashRead (0x0009)",
+  "start": 0,
+  "end": 8388608,
+  "block": 250,
+  "hdr_skipped": 6,
+  "bytes": 8388608,
+  "blocks": 33555,
+  "missing": [],
+  "sha256": "b632bec81c9960cf86f72ee0a86f85ab3c2727c1a725ec3845e8b3a5c508a711",
+  "seconds": 41.92
+}
