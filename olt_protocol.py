@@ -347,17 +347,102 @@ def find_interface(host_mac: str = HOST_MAC) -> str:
 
 
 def list_interfaces() -> List[Tuple[str, str, str]]:
-    """Retorna (nome amigável, MAC, id Npcap) para escolha manual."""
+    """Retorna (nome amigável, MAC, id) para escolha manual ou descoberta."""
     out = []
     try:
         from scapy.arch.windows import get_windows_if_list
+        available = set(get_if_list())
         for i in get_windows_if_list():
             guid = i.get('guid') or ''
-            out.append((i.get('name', ''), (i.get('mac') or '').lower(),
-                        r'\Device\NPF_' + guid if guid else ''))
+            cand = r'\Device\NPF_' + guid if guid else ''
+            if cand and cand in available:
+                out.append((i.get('name', ''), (i.get('mac') or '').lower().replace('-', ':'), cand))
+        if out:
+            return out
+    except Exception:
+        pass
+    try:
+        from scapy.all import get_if_hwaddr
+        for name in get_if_list():
+            if name == 'lo':
+                continue
+            try:
+                mac = (get_if_hwaddr(name) or '').lower().replace('-', ':')
+            except Exception:
+                mac = ''
+            out.append((name, mac, name))
     except Exception:
         pass
     return out
+
+
+def discover_olts(timeout: float = 0.6, verbose: bool = False) -> List[Dict[str, str]]:
+    """Envia Get OltVersion em broadcast em todas as interfaces e retorna as OLTs que responderem."""
+    found: List[Dict[str, str]] = []
+    lock = threading.Lock()
+    seen = set()
+
+    def probe(iface_name: str, host_mac: str, iface_id: str) -> None:
+        if not host_mac or host_mac in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'):
+            return
+        tsx = 0xD001
+        payload = build_payload(tsx, TYPE_GET, MSG_IDS['OltVersion'], 0xFF, b'')
+        pkt = Ether(src=host_mac, dst=BROADCAST, type=ETHERTYPE) / Raw(payload)
+        stop_ev = threading.Event()
+
+        def on_pkt(rx) -> None:
+            if Ether not in rx:
+                return
+            eth = rx[Ether]
+            if eth.type != ETHERTYPE:
+                return
+            try:
+                frame = parse_payload(bytes(eth.payload))
+            except ValueError:
+                return
+            if frame.msg_type == TYPE_GET_RESPONSE and frame.msg_id == MSG_IDS['OltVersion']:
+                olt_mac = eth.src.lower()
+                ver = decode_content(0x0000, frame.content)
+                key = (iface_id, olt_mac)
+                with lock:
+                    if key not in seen:
+                        seen.add(key)
+                        found.append({
+                            'iface': iface_id,
+                            'iface_name': iface_name,
+                            'host_mac': host_mac,
+                            'olt_mac': olt_mac,
+                            'version': ver,
+                        })
+                if verbose:
+                    print(f'[DISCOVER] OLT {olt_mac} (v={ver}) em {iface_name} [{host_mac}]')
+                stop_ev.set()
+
+        def sender() -> None:
+            threading.Event().wait(0.05)
+            try:
+                sendp(pkt, iface=iface_id, verbose=False)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=sender, daemon=True)
+        t.start()
+        try:
+            sniff(iface=iface_id, store=False, timeout=timeout, prn=on_pkt,
+                  stop_filter=lambda _: stop_ev.is_set())
+        except Exception:
+            pass
+
+    threads = []
+    for iface_name, host_mac, iface_id in list_interfaces():
+        if not iface_id:
+            continue
+        th = threading.Thread(target=probe, args=(iface_name, host_mac, iface_id), daemon=True)
+        th.start()
+        threads.append(th)
+    for th in threads:
+        th.join(timeout + 0.5)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -367,17 +452,54 @@ def list_interfaces() -> List[Tuple[str, str, str]]:
 class OltClient:
     """Cliente L2 com casamento de respostas por tsx-id."""
 
-    def __init__(self, iface: Optional[str] = None, olt_mac: str = OLT_MAC,
-                 host_mac: str = HOST_MAC, timeout: float = 2.0,
+    def __init__(self, iface: Optional[str] = None, olt_mac: Optional[str] = 'auto',
+                 host_mac: Optional[str] = 'auto', timeout: float = 2.0,
                  verbose: bool = False):
-        self.iface = iface or find_interface(host_mac)
-        self.olt_mac = olt_mac.lower()
-        self.host_mac = host_mac.lower()
         self.timeout = timeout
         self.verbose = verbose
+        auto_olt = olt_mac in (None, '', 'auto')
+        auto_host = host_mac in (None, '', 'auto')
+
+        if iface is None and (auto_olt or auto_host):
+            hits = discover_olts(timeout=0.6, verbose=verbose)
+            if hits:
+                hit = hits[0]
+                iface = hit['iface']
+                if auto_host:
+                    host_mac = hit['host_mac']
+                if auto_olt:
+                    olt_mac = hit['olt_mac']
+
+        if iface is None:
+            iface = find_interface(HOST_MAC if auto_host else str(host_mac))
+        if auto_host:
+            try:
+                from scapy.all import get_if_hwaddr
+                hw = (get_if_hwaddr(iface) or '').lower().replace('-', ':')
+                host_mac = hw if hw and hw != '00:00:00:00:00:00' else HOST_MAC
+            except Exception:
+                host_mac = HOST_MAC
+        if auto_olt:
+            olt_mac = OLT_MAC
+
+        self.iface = iface
+        self.olt_mac = str(olt_mac).lower()
+        self.host_mac = str(host_mac).lower()
         self._tsx = 1
         self._lock = threading.Lock()
         self._waiters: Dict[int, Tuple[threading.Event, List[OltFrame]]] = {}
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sniff_loop, daemon=True)
+        self._thread.start()
+
+    def rebind(self, iface: str, host_mac: str, olt_mac: str) -> None:
+        """Troca a interface/MAC alvo sem reiniciar o processo."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self.iface = iface
+        self.host_mac = host_mac.lower()
+        self.olt_mac = olt_mac.lower()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._sniff_loop, daemon=True)
         self._thread.start()

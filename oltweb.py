@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from olt_protocol import (
     DISCOVERY_IDS, FLASH_BLOCK, FLASH_READ_DATA, FLASH_READ_HDR, FLASH_SIZE,
     HOST_MAC, MSG_ID_NAMES, MSG_IDS, OLT_MAC, REG_DOCS, OltClient,
-    decode_content, find_interface, list_interfaces,
+    decode_content, discover_olts, find_interface, list_interfaces,
 )
 from oltctl import SET_SPECS, resolve_set_key
 
@@ -420,6 +420,7 @@ pre{
   <div class="hdr-right">
     <span class="pill" id="conn"><span class="dot"></span><span>conectando…</span></span>
     <label class="pill" style="cursor:pointer"><input type="checkbox" id="auto" checked style="margin:0"> Auto 5s</label>
+    <button onclick="doDiscover()">Buscar OLT</button>
     <button class="primary" onclick="refreshAll()">Atualizar tudo</button>
   </div>
 </header>
@@ -642,6 +643,20 @@ async function init(){
     $('conn').innerHTML='<span class="dot"></span><span>offline: '+cell(e.message)+'</span>';
     $('conn').className='pill err';
   }
+}
+async function doDiscover(){
+  toast('Procurando OLT em todas as interfaces…');
+  try{
+    const r = await j('/api/discover',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(r.found && r.found.length){
+      const hit = r.found[0];
+      $('device').textContent = hit.olt_mac.toUpperCase();
+      toast(`OLT encontrada: ${hit.olt_mac} (${hit.version}) em ${hit.iface_name}`);
+      await refreshAll(); loadOnus(); loadLog();
+    }else{
+      toast('Nenhuma OLT respondeu ao broadcast 0x88B6.');
+    }
+  }catch(e){toast('Erro na descoberta: '+e.message);}
 }
 async function refreshAll(){
   try{
@@ -881,6 +896,19 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         try:
             data = self._body()
+            if u.path == '/api/discover':
+                hits = discover_olts(timeout=max(0.6, CONFIG.get('timeout', 0.3)))
+                if hits:
+                    hit = hits[0]
+                    with API_LOCK:
+                        CLIENT.rebind(hit['iface'], hit['host_mac'], hit['olt_mac'])
+                    log_event('ok', f"OLT descoberta: {hit['olt_mac']} ({hit['version']}) em {hit['iface_name']}")
+                else:
+                    log_event('warn', 'Nenhuma OLT respondeu ao broadcast de descoberta')
+                return self.send_json({
+                    'found': hits,
+                    'active': {'iface': CLIENT.iface, 'host_mac': CLIENT.host_mac, 'olt_mac': CLIENT.olt_mac},
+                })
             if u.path == '/api/set':
                 return self.send_json(api_set(
                     data.get('command'), data.get('value'),
@@ -909,8 +937,8 @@ def main():
     ap.add_argument('--bind', default='127.0.0.1', help='endereço de escuta')
     ap.add_argument('--port', type=int, default=8080)
     ap.add_argument('--iface', help='id Npcap da interface')
-    ap.add_argument('--olt', default=OLT_MAC)
-    ap.add_argument('--host-mac', default=HOST_MAC)
+    ap.add_argument('--olt', default='auto', help='MAC da OLT (padrão auto = descoberta L2)')
+    ap.add_argument('--host-mac', default='auto', help='MAC de origem (padrão auto)')
     ap.add_argument('--timeout', type=float, default=0.3)
     ap.add_argument('--dump-file', default='web_flash_backup.bin')
     ap.add_argument('--open', action='store_true', help='abre o navegador')

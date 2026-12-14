@@ -35,7 +35,7 @@ from olt_protocol import (
     BROADCAST, DISCOVERY_IDS, FLASH_BLOCK, FLASH_READ_DATA, FLASH_READ_HDR,
     FLASH_SIZE, HOST_MAC, MSG_IDS, MSG_ID_NAMES, MSG_TYPES, OLT_MAC,
     ONU_STATUS, TYPE_GET, TYPE_SET, OltClient, build_payload, decode_content,
-    find_interface, list_interfaces,
+    discover_olts, find_interface, list_interfaces,
 )
 
 # ---------------------------------------------------------------------------
@@ -455,8 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=__doc__,
     )
     p.add_argument('--iface', help='id Npcap da interface (ex.: \\Device\\NPF_{...})')
-    p.add_argument('--olt', default=OLT_MAC, help=f'MAC da OLT (padrão {OLT_MAC})')
-    p.add_argument('--host', default=HOST_MAC, help='MAC de origem (padrão o da captura)')
+    p.add_argument('--olt', default='auto', help='MAC da OLT (padrão auto = descoberta L2)')
+    p.add_argument('--host', default='auto', help='MAC de origem (padrão auto = MAC da interface)')
     p.add_argument('--timeout', type=float, default=2.0, help='timeout por resposta (s)')
     p.add_argument('-v', '--verbose', action='store_true', help='mostra TX/RX brutos')
     p.add_argument('--yes', action='store_true', help='confirma escritas não-destrutivas')
